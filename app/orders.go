@@ -176,7 +176,7 @@ func (v *Orders) fillOrderBook() error {
 			return nil
 		}
 
-		return v.repriceToPool(myBuys, mySells)
+		return v.repriceToPool(balances, myBuys, mySells)
 	}
 
 	myOrdersCount := len(myBuys) + len(mySells)
@@ -211,13 +211,13 @@ func (v *Orders) fillOrderBook() error {
 	}
 	v.l.WithField("start_price", startPrice).Debug("start price truncated")
 
-	err = v.fillOrders(sells, startPrice, tradebinTypes.OrderTypeSell, v.ordersConfig.GetSellNo(), v.buildPricesMap(mySells))
+	err = v.fillOrders(sells, startPrice, tradebinTypes.OrderTypeSell, v.ordersConfig.GetSellNo(), v.buildPricesMap(mySells), bBuy)
 	if err != nil {
 		return fmt.Errorf("failed to fill sell orders: %v", err)
 	}
 
 	buyStartPrice := startPrice.Sub(*step)
-	err = v.fillOrders(buys, &buyStartPrice, tradebinTypes.OrderTypeBuy, v.ordersConfig.GetBuyNo(), v.buildPricesMap(myBuys))
+	err = v.fillOrders(buys, &buyStartPrice, tradebinTypes.OrderTypeBuy, v.ordersConfig.GetBuyNo(), v.buildPricesMap(myBuys), sSell)
 	if err != nil {
 		return fmt.Errorf("failed to fill buy orders: %v", err)
 	}
@@ -236,7 +236,10 @@ func (v *Orders) buildPricesMap(orders []tradebinTypes.Order) map[string]struct{
 	return prices
 }
 
-func (v *Orders) fillOrders(existingOrders []tradebinTypes.AggregatedOrder, startPrice *math.LegacyDec, orderType string, neededOrders int, excludedPrices map[string]struct{}) error {
+// fillOrders places neededOrders levels from startPrice outwards. oppositeBest is the best price on the other
+// side of the book (zero when that side is empty): levels crossing it are skipped, since the chain refuses a
+// sell below the best buy and a buy above the best sell, and one refused order fails the whole tx.
+func (v *Orders) fillOrders(existingOrders []tradebinTypes.AggregatedOrder, startPrice *math.LegacyDec, orderType string, neededOrders int, excludedPrices map[string]struct{}, oppositeBest *math.LegacyDec) error {
 	l := v.l.WithField("orderType", orderType)
 
 	l.Info("start building order add messages")
@@ -275,8 +278,12 @@ func (v *Orders) fillOrders(existingOrders []tradebinTypes.AggregatedOrder, star
 			continue
 		}
 
-		shouldPlace := true
+		shouldPlace := !crossesBook(orderType, newStartPrice, oppositeBest)
 		for _, existing := range existingOrders {
+			if !shouldPlace {
+				break
+			}
+
 			if existing.OrderType != orderType {
 				return fmt.Errorf("expected order type to be %s but encountered order of different type: %s", orderType, existing.OrderType)
 			}
@@ -466,7 +473,7 @@ func (v *Orders) shouldFillOrderBook(marketId string) bool {
 
 // repriceToPool moves the wallet's ladder onto the targets derived from the pool spot price: own orders
 // off the targets are cancelled in one tx and the missing targets are placed in one tx.
-func (v *Orders) repriceToPool(myBuys, mySells []tradebinTypes.Order) error {
+func (v *Orders) repriceToPool(balances *dto.MarketBalance, myBuys, mySells []tradebinTypes.Order) error {
 	reference, err := v.poolReferencePrice()
 	if err != nil {
 		return err
@@ -477,6 +484,16 @@ func (v *Orders) repriceToPool(myBuys, mySells []tradebinTypes.Order) error {
 
 	sellCancels, sellMissing := v.diffOrders(mySells, sellTargets)
 	buyCancels, buyMissing := v.diffOrders(myBuys, buyTargets)
+
+	bookBuys, bookSells, err := v.ordersProvider.GetActiveOrders(balances)
+	if err != nil {
+		return fmt.Errorf("failed to get active orders: %w", err)
+	}
+	// own orders are either kept on target or cancelled below, so only other traders' levels can refuse a create
+	othersBuy := othersBest(bookBuys, myBuys, true)
+	othersSell := othersBest(bookSells, mySells, false)
+	sellMissing = v.dropCrossing(tradebinTypes.OrderTypeSell, sellMissing, othersBuy)
+	buyMissing = v.dropCrossing(tradebinTypes.OrderTypeBuy, buyMissing, othersSell)
 
 	cancels := append(sellCancels, buyCancels...)
 	if len(cancels) > 0 {
@@ -606,6 +623,76 @@ func (v *Orders) createMsgs(orderType string, prices []math.LegacyDec) []*tradeb
 	}
 
 	return msgs
+}
+
+// crossesBook reports whether an order at price would be refused by the chain because the opposite side
+// already has a better price (a sell below the best buy, a buy above the best sell). An equal price is
+// skipped too: it would take the other order instead of resting on the book.
+func crossesBook(orderType string, price math.LegacyDec, oppositeBest *math.LegacyDec) bool {
+	if oppositeBest == nil || !oppositeBest.IsPositive() {
+		return false
+	}
+
+	if orderType == tradebinTypes.OrderTypeSell {
+		return price.LTE(*oppositeBest)
+	}
+
+	return price.GTE(*oppositeBest)
+}
+
+func (v *Orders) dropCrossing(orderType string, prices []math.LegacyDec, oppositeBest *math.LegacyDec) []math.LegacyDec {
+	kept := make([]math.LegacyDec, 0, len(prices))
+	for _, p := range prices {
+		if crossesBook(orderType, p, oppositeBest) {
+			continue
+		}
+		kept = append(kept, p)
+	}
+
+	if dropped := len(prices) - len(kept); dropped > 0 {
+		v.l.WithField("orderType", orderType).WithField("opposite_best", oppositeBest.String()).
+			Warnf("skipping %d levels that cross other traders' orders", dropped)
+	}
+
+	return kept
+}
+
+// othersBest is the best price among book levels that still hold volume once own orders are taken out
+// (highest for buys, lowest for sells), or nil when only own orders are on that side.
+func othersBest(book []tradebinTypes.AggregatedOrder, own []tradebinTypes.Order, highest bool) *math.LegacyDec {
+	ownAmounts := make(map[string]math.Int, len(own))
+	for _, o := range own {
+		amount, ok := math.NewIntFromString(o.Amount)
+		if !ok {
+			continue
+		}
+		key := priceKey(math.LegacyMustNewDecFromStr(o.Price))
+		if prev, found := ownAmounts[key]; found {
+			amount = amount.Add(prev)
+		}
+		ownAmounts[key] = amount
+	}
+
+	var best *math.LegacyDec
+	for _, level := range book {
+		amount, ok := math.NewIntFromString(level.Amount)
+		if !ok {
+			continue
+		}
+		price := math.LegacyMustNewDecFromStr(level.Price)
+		if mine, found := ownAmounts[priceKey(price)]; found {
+			amount = amount.Sub(mine)
+		}
+		if !amount.IsPositive() {
+			continue
+		}
+		if best == nil || (highest && price.GT(*best)) || (!highest && price.LT(*best)) {
+			p := price
+			best = &p
+		}
+	}
+
+	return best
 }
 
 func priceKey(price math.LegacyDec) string {
