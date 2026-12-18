@@ -192,3 +192,53 @@ func TestOrders_PoolWithOtherDenomsIsRejected(t *testing.T) {
 	require.Error(t, f.filler.FillOrderBook())
 	require.Empty(t, f.submitter.adds)
 }
+
+func bookLevel(orderType, price, amount string) tradebinTypes.AggregatedOrder {
+	return tradebinTypes.AggregatedOrder{MarketId: ubze + "/" + usdc, OrderType: orderType, Amount: amount, Price: price}
+}
+
+func TestOrders_PoolLadderSkipsLevelsCrossingOtherTraders(t *testing.T) {
+	f := newOrdersFixture(t)
+	// another trader bids above the pool reference: sells at or below that bid would be refused by the chain
+	f.orders.bookBuys = []tradebinTypes.AggregatedOrder{bookLevel(tradebinTypes.OrderTypeBuy, "0.000335", "5000")}
+	// and asks just above our top buy level
+	f.orders.bookSells = []tradebinTypes.AggregatedOrder{bookLevel(tradebinTypes.OrderTypeSell, "0.000331", "5000")}
+
+	require.NoError(t, f.filler.FillOrderBook())
+
+	require.Len(t, f.submitter.adds, 1)
+	require.Equal(t, []string{"0.000336"}, placedPrices(f.submitter.adds, tradebinTypes.OrderTypeSell))
+	require.Equal(t, []string{"0.000329", "0.00033"}, placedPrices(f.submitter.adds, tradebinTypes.OrderTypeBuy))
+}
+
+func TestOrders_PoolLadderIgnoresOwnLevelsInTheBook(t *testing.T) {
+	f := newOrdersFixture(t)
+	// our own stale buy is the best bid: it is cancelled in the same cycle, so it must not block our sells
+	f.orders.buys = []tradebinTypes.Order{ownOrder("b-stale", tradebinTypes.OrderTypeBuy, "0.000340")}
+	f.orders.bookBuys = []tradebinTypes.AggregatedOrder{bookLevel(tradebinTypes.OrderTypeBuy, "0.000340", "100")}
+
+	require.NoError(t, f.filler.FillOrderBook())
+
+	require.Equal(t, []string{"b-stale"}, cancelledIds(f.submitter.cancels))
+	require.Equal(t, []string{"0.000334", "0.000335", "0.000336"}, placedPrices(f.submitter.adds, tradebinTypes.OrderTypeSell))
+}
+
+func TestOrders_SpreadModeSkipsSellsBelowTheBestBuy(t *testing.T) {
+	orders := &fakeOrders{
+		// the last trade hit a foreign buy at 51.08567; truncated to the step it gives a start price of 51
+		last:      &tradebinTypes.HistoryOrder{OrderType: tradebinTypes.OrderTypeBuy, Price: "51.08567", Maker: "someone", Taker: "else", ExecutedAt: time.Now().Add(-time.Hour).Unix()},
+		bookBuys:  []tradebinTypes.AggregatedOrder{bookLevel(tradebinTypes.OrderTypeBuy, "51.08567", "2000000")},
+		bookSells: []tradebinTypes.AggregatedOrder{bookLevel(tradebinTypes.OrderTypeSell, "60", "1000")},
+	}
+	submitter := &fakeSubmitter{}
+	market := &config.Market{BaseDenom: ubze, QuoteDenom: usdc}
+	ordersCfg := &config.Orders{Buy: 3, Sell: 3, Step: "1", StartPrice: "50", MinAmount: 100, MaxAmount: 100}
+	balances := &fakeBalances{coins: map[string]int64{ubze: 1_000_000_000, usdc: 1_000_000}}
+	filler, err := app.NewOrdersFiller(quietLogger(), ordersCfg, market, balances, fakeAddress{}, orders, submitter, &fakeHalts{}, &fakePools{})
+	require.NoError(t, err)
+
+	require.NoError(t, filler.FillOrderBook())
+
+	require.Equal(t, []string{"52", "53", "54"}, placedPrices(submitter.adds, tradebinTypes.OrderTypeSell))
+	require.Equal(t, []string{"48", "49", "50"}, placedPrices(submitter.adds, tradebinTypes.OrderTypeBuy))
+}

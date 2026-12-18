@@ -93,12 +93,13 @@ func (f *fakeBroadcaster) BroadcastBlock(msgs []sdk.Msg) error {
 }
 
 type fakeOrders struct {
-	buys, sells []tradebinTypes.Order
-	last        *tradebinTypes.HistoryOrder
+	buys, sells         []tradebinTypes.Order
+	bookBuys, bookSells []tradebinTypes.AggregatedOrder
+	last                *tradebinTypes.HistoryOrder
 }
 
 func (f *fakeOrders) GetActiveOrders(*dto.MarketBalance) ([]tradebinTypes.AggregatedOrder, []tradebinTypes.AggregatedOrder, error) {
-	return nil, nil, nil
+	return f.bookBuys, f.bookSells, nil
 }
 
 func (f *fakeOrders) GetAddressActiveOrders(string, string, int) ([]tradebinTypes.Order, []tradebinTypes.Order, error) {
